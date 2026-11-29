@@ -131,7 +131,7 @@ A line on stderr says what happened. It says "removed" only when the plugin actu
 
 ### Fail-open
 
-Network errors, timeouts (>4s), malformed responses, a full disk, or a locked SQLite file all **fail open**: the tool call proceeds and (for network issues) a warning is written to stderr. An unreachable gateway never produces an approval prompt. Hermes has no unattended tier in this plugin, so this holds for every session, background runs included. A call that ran without a policy check is recorded as a lapse and shows as "ran ungoverned" in the console.
+Network errors, timeouts (>4s), malformed responses, a full disk, or a locked SQLite file all **fail open**: the tool call proceeds and (for network issues) a warning is written to stderr. An unreachable gateway never produces an approval prompt. This holds in every tier. Runs nobody is watching report `agent_tier: "background"` on both PreToolUse and PostToolUse, with `tier_signals.entrypoint` saying why: `yolo` (`--yolo`, a session `/yolo`, or an unattended `-z` turn), `approvals-off`, `single-query` (`-q`), `cron`, `gateway` (a messaging-gateway session) or `ci` (also `tier_signals.ci: true`). Every other run reports `interactive`, so the plugin never tightens on a guess; if detecting the tier fails, the call reports `interactive` with `tier_signals.detectError: true`. A call that ran without a policy check is recorded as a lapse and shows as "ran ungoverned" in the console.
 
 ### "Ask" semantic
 
