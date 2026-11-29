@@ -336,8 +336,9 @@ def _key_rejected(tool_name: str, status: int, code: str | None, session_id: str
     """A 401/403 is NOT the gateway being down — it is this machine's key being
     revoked, mistyped, or from a deleted workspace. Reading it as "gateway
     returned HTTP 401" left a user running ungoverned believing it was our
-    outage. Hermes has no unattended tier (every call is "interactive" and the
-    plugin fails open everywhere), so the call proceeds; the lapse is logged
+    outage. The plugin fails open in every tier (runs nobody is watching
+    report "background", everything else "interactive"), so the call
+    proceeds; the lapse is logged
     and the message names the cause and the fix. `code: "workspace_deleted"`:
     the owner deleted the workspace on purpose — say so once per session, then
     proceed silently while still logging the lapse. (gatewaystack-connect#1693,
@@ -554,6 +555,47 @@ def _attended() -> dict[str, Any]:
         return {"claim": False, "source": "env", "mode": "unknown"}
 
 
+# --- Agent tier -----------------------------------------------------------------
+# A run nobody is watching reports `background`; everything else keeps
+# `interactive`. The gateway keeps only these tier_signals keys: entrypoint
+# (string, 32 chars), ci and detectError (each true).
+
+_TIER_ENTRYPOINT_MAX = 32
+
+
+def _background_signals(mode: str) -> dict[str, Any]:
+    signals: dict[str, Any] = {"entrypoint": mode[:_TIER_ENTRYPOINT_MAX]}
+    if mode == "ci":
+        signals["ci"] = True
+    return signals
+
+
+def _read_tier() -> tuple[str, dict[str, Any]]:
+    """Check every background signal on its own, unlike _read_attended: a
+    setting that cannot be read (None) must not hide a cron or gateway run."""
+    if _yolo_env() or _session_yolo() is True or _unattended_turn() is True:
+        return "background", _background_signals("yolo")
+    if _approval_mode() == "off":
+        return "background", _background_signals("approvals-off")
+    if _finite_turn() is True:
+        return "background", _background_signals("single-query")
+    for name, env_mode in _NO_PERSON_ENV:
+        if _env_set(name):
+            return "background", _background_signals(env_mode)
+    # unknown → interactive (today's value; never tighten on a guess)
+    return "interactive", {}
+
+
+def _agent_tier() -> tuple[str, dict[str, Any]]:
+    """(tier, tier_signals) for this call. Never raises."""
+    try:
+        return _read_tier()
+    except Exception:
+        # unknown → interactive (today's value; never tighten on a guess),
+        # and say so via detectError.
+        return "interactive", {"detectError": True}
+
+
 def _rule_key(tool_name: str, verdict: dict[str, Any], tool_call_id: str) -> str:
     """Unique per ask. Hermes stores a [s]ession or [a]lways answer under this
     key and approves later asks with the same key unasked, so a shared key
@@ -604,13 +646,16 @@ def _pre_tool_call(
     # Ledger first: whatever happens next, this call HAD its pre hook run.
     _note_pre(_call_key(tool_name, args, tool_call_id))
 
+    tier, tier_signals = _agent_tier()
     body: dict[str, Any] = {
         "tool_name": tool_name,
         "tool_input": args,
         "session_id": task_id,
         "hook_event_name": "PreToolUse",
-        "agent_tier": "interactive",
+        "agent_tier": tier,
     }
+    if tier_signals:
+        body["tier_signals"] = tier_signals
     if tool_call_id:
         body["call_id"] = tool_call_id
     attended = _attended()
@@ -678,6 +723,7 @@ def _build_entry(
     if truncated:
         output_str = output_str[:POST_HOOK_PAYLOAD_CEILING]
 
+    tier, tier_signals = _agent_tier()
     body: dict[str, Any] = {
         "tool_name": tool_name,
         "tool_input": args,
@@ -685,8 +731,10 @@ def _build_entry(
         "session_id": task_id,
         "duration_ms": duration_ms,
         "hook_event_name": "PostToolUse",
-        "agent_tier": "interactive",
+        "agent_tier": tier,
     }
+    if tier_signals:
+        body["tier_signals"] = tier_signals
     if tool_call_id:
         body["call_id"] = tool_call_id
     lapses = _drain_lapses()
