@@ -209,7 +209,7 @@ def _post_json_noauth(url: str, body: dict[str, Any]) -> dict[str, Any]:
 
 
 def _login_device(creds: Path) -> int:
-    """Device-code login for headless boxes (#303): no browser needed HERE —
+    """Device-code login for headless boxes: no browser needed HERE —
     a short code is approved from any browser, and the key lands directly in
     this machine's credentials file. The device_code never leaves this
     process; the human-facing user_code can't redeem anything by itself."""
@@ -622,7 +622,7 @@ def cmd_proxy_setup(args: argparse.Namespace) -> int:
             if b"Unknown model" in body:
                 print("  The proxy doesn't route this model id — check the model name.")
             elif b"workspace_deleted" in body:
-                # Same cause the governance hook names (gatewaystack-connect#1693).
+                # Same cause the governance hook names.
                 print("  The ACP workspace this key belongs to has been deleted — re-run `acp-hermes login` to connect a new one.")
             elif getattr(e, "code", None) in (401, 403):
                 print("  Auth failed — the ACP key is revoked or invalid; re-run `acp-hermes login`.")

@@ -3,7 +3,7 @@
 Drives the REAL entry point (acp_hermes._post_tool_call, the function that
 acp_hermes.register() wires onto Hermes's native "post_tool_call" hook name)
 against a fake gateway, using the shared corpus vendored at
-tests/fixtures/plugin-corpus.json (see davidcrowe/gatewaystack-connect#1344).
+tests/fixtures/plugin-corpus.json, which mirrors the gateway's conformance corpus.
 
 Canonical field mapping (declared per the corpus's post-tool contract):
   - tool_name: hermes has NO tool-name canonicalisation table. The native
@@ -49,8 +49,8 @@ def _load_corpus() -> dict:
     if fp != PINNED_FINGERPRINT:
         raise AssertionError(
             f"vendored plugin-corpus.json fingerprint {fp} != pinned "
-            f"{PINNED_FINGERPRINT}; re-vendor from "
-            "davidcrowe/gatewaystack-connect:conformance/plugin-corpus.json"
+            f"{PINNED_FINGERPRINT}; re-vendor it from the gateway's "
+            "conformance corpus"
         )
     return json.loads(raw)
 
@@ -69,7 +69,7 @@ PLUGIN_ROWS = {
 # until the entry is removed), and the full list is checked against every
 # case's actual outcome (so an undeclared NEW failure also turns this file
 # red instead of silently passing).
-# #1334 (notice-shown) was fixed on this branch; no divergences remain.
+# notice-shown was fixed on this branch; no divergences remain.
 EXPECTED_DIVERGENCES: list[dict] = []
 _DIVERGENT_CASE_IDS = {d["case"] for d in EXPECTED_DIVERGENCES}
 
