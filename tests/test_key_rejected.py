@@ -1,8 +1,7 @@
 """A 401/403 from the policy check is a credential failure, not an outage, and
 a 401 with `code: "workspace_deleted"` says so once per session
-(gatewaystack-connect#1693; mirrors codex-acp-plugin / pi-acp-plugin
-test/key-rejected). Hermes has no unattended tier — every call is
-"interactive" and the plugin fails open — so there is no deny case here.
+(mirrors codex-acp-plugin / pi-acp-plugin test/key-rejected). The plugin fails
+open on a rejected key, so there is no deny case here.
 """
 
 from __future__ import annotations
