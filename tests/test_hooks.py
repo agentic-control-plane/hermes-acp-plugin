@@ -210,7 +210,7 @@ def test_register_wires_both_hooks():
 # ---------------------------------------------------------------------------
 # Pre-lapse ledger (0.3.0): a call that ran without a pre-call verdict must
 # reach the gateway as `pre_lapse` on the next PostToolUse, never as a clean
-# pass. Same wire contract as the Claude Code plugin (#902) + call_id (#681).
+# pass. Same wire contract as the Claude Code plugin, plus call_id.
 # ---------------------------------------------------------------------------
 
 import acp_hermes as _plugin  # noqa: E402

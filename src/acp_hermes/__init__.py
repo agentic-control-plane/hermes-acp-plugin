@@ -33,8 +33,8 @@ check is a coverage gap ACP must be able to see. Two ways it happens:
 The pre hook records every call it handled; the post hook checks the
 ledger and carries any lapse to the gateway as `pre_lapse: [{at, tool,
 detail}]` on the next PostToolUse — the same wire contract the Claude Code
-plugin uses (#902) — so the console shows "ran ungoverned" instead of a
-clean pass. Both hooks also send `call_id` (#681) so the rows pair.
+plugin uses — so the console shows "ran ungoverned" instead of a
+clean pass. Both hooks also send `call_id` so the rows pair.
 
 Personal data removal (0.4.0): Hermes's `transform_tool_result` hook runs
 after post_tool_call and before the result reaches the conversation; the
@@ -311,7 +311,7 @@ def _post_json_full(
             except Exception:
                 pass
         if exc.code in (401, 403):
-            # A rejected key, not an outage — the caller names it (#1693).
+            # A rejected key, not an outage — the caller names it.
             return None, f"key rejected (HTTP {exc.code})", exc.code, code
         # 4xx/5xx: the gateway answered but did not decide (429, 5xx).
         # Report it as what it is, not as "unreachable".
@@ -341,8 +341,8 @@ def _key_rejected(tool_name: str, status: int, code: str | None, session_id: str
     proceeds; the lapse is logged
     and the message names the cause and the fix. `code: "workspace_deleted"`:
     the owner deleted the workspace on purpose — say so once per session, then
-    proceed silently while still logging the lapse. (gatewaystack-connect#1693,
-    ported from codex-acp-plugin / pi-acp-plugin.)"""
+    proceed silently while still logging the lapse. (Ported from
+    codex-acp-plugin / pi-acp-plugin.)"""
     detail = f"key rejected (HTTP {status})"
     _note_lapse(tool_name, f"key rejected at PreToolUse: http {status}")
     _lapse_line({"kind": "UNGOVERNED", "tool": tool_name, "session": session_id, "detail": detail})
@@ -887,7 +887,7 @@ def _show_notice(text: Any) -> None:
     # Gateway notices (cost advisories, shadow) ride `notice`. Hermes has no
     # message channel on the post hook, so they go to stderr, the surface this
     # plugin already uses for the person. Same contract as the Claude Code
-    # plugin: ACP_SHADOW=off silences them (gatewaystack-connect#1334).
+    # plugin: ACP_SHADOW=off silences them.
     if isinstance(text, str) and text.strip() and not _notices_off():
         sys.stderr.write(text.strip()[:2000] + "\n")
 
