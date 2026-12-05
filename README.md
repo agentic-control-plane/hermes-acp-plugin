@@ -127,7 +127,7 @@ When you are logged in and your workspace removes personal data, tool results ar
 - **At exit:** any audit records still waiting are sent within about 5 seconds in total; the rest are dropped with one warning on stderr.
 - **Any failure** (gateway down, timeout, malformed reply): the original result is kept.
 
-A line on stderr says what happened. It says "removed" only when the plugin actually replaced the result; otherwise it says personal data was found and the model saw it unchanged. `ACP_SHADOW=off` silences it with the other notices. Not yet verified against a live Hermes build.
+A line on stderr says what happened. It says "removed" only when the plugin actually replaced the result; otherwise it says personal data was found and the model saw it unchanged. `ACP_SHADOW=off` silences it with the other notices. When the gateway blocks a result but no replacement reaches the model, a `[ACP] Policy blocks this <tool> result (…)` line on stderr says so, and the model sees the result unchanged; `ACP_SHADOW=off` does not silence this line. One exception: on a Hermes with `transform_tool_result`, when the "found … unchanged" line is already printed for a personal-data block, the block line is not repeated. On an older Hermes the block line is always written. Not yet verified against a live Hermes build.
 
 ### Fail-open
 
@@ -168,6 +168,8 @@ Sends `X-GS-Client: hermes-plugin/<version>` so the dashboard, policy router, an
 **No audit events appearing on the dashboard.** Check that `ACP_BEARER_TOKEN` is set in the shell that launched `hermes`, not just your `.zshrc` after the fact. Hermes inherits the env at process start.
 
 **Every tool call blocked.** Look at stderr. A `[ACP] gateway unreachable` warning means network failure (fail-open kicked in, so something else blocked you, maybe a policy from another hook). A `[ACP] Denied by policy: …` means the server returned `deny`; check the policy in the ACP dashboard.
+
+**Tool calls blocked on a slow network (`plugins.hook_callback_timeout`).** Hermes treats a `pre_tool_call` callback that runs longer than `plugins.hook_callback_timeout` as a failure and blocks the call. The default is 30 seconds, `0` disables the limit, and the maximum is 600. The plugin's gateway request times out after 4 seconds, so the default is safe, but a value below about 5 seconds can make Hermes block tool calls when the network is slow. Leave it at the default or set it to 5 or more.
 
 ## License
 
