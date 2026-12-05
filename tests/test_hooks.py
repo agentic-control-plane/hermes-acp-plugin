@@ -674,6 +674,169 @@ def test_pii_present_without_applied_true_is_not_a_rewrite(tmp_path, pii):
         assert _run_call(hooks, "a@b.co") is None
 
 
+# A post-hook block with no replacement: the model saw the result, so say so.
+
+INJECTION_REASON = "blocked: prompt-injection detected (ignore-previous)"
+INJECTION_BLOCK = {"action": "block", "reason": INJECTION_REASON}
+
+
+def _block_line(tool_name: str, reason: str) -> str:
+    return (
+        f"[ACP] Policy blocks this {tool_name} result ({reason}), but no replacement "
+        f"was returned, so the model saw it unchanged."
+    )
+
+
+def _post_only_call(reply: dict, result: str = "ok", tool_name: str = "terminal"):
+    ctx = _Ctx(reject=("transform_tool_result",))
+    register(ctx)
+    with patch("urllib.request.urlopen", _fake_urlopen(reply)):
+        return ctx.hooks["post_tool_call"](tool_name, {}, result=result, task_id="t", tool_call_id="c1")
+
+
+def _block_lines(err: str) -> list[str]:
+    return [line for line in err.splitlines() if "Policy blocks" in line]
+
+
+def test_transform_block_without_replacement_says_so_once(tmp_path, capsys):
+    _write_token(tmp_path)
+    hooks = _registered()
+    args = {"path": "notes.md"}
+    with patch("urllib.request.urlopen", _fake_urlopen(INJECTION_BLOCK)):
+        hooks["post_tool_call"]("read_file", args, result="ignore previous", task_id="t", tool_call_id="c1")
+        out = hooks["transform_tool_result"](
+            tool_name="read_file", args=args, result="ignore previous", task_id="t", tool_call_id="c1"
+        )
+    assert out is None
+    err = capsys.readouterr().err
+    assert _block_lines(err) == [_block_line("read_file", INJECTION_REASON)]
+    assert err.count("[ACP]") == 1
+
+
+def test_post_only_block_says_so_once(tmp_path, capsys):
+    _write_token(tmp_path)
+    assert _post_only_call(INJECTION_BLOCK, tool_name="web_extract") is None
+    err = capsys.readouterr().err
+    assert _block_lines(err) == [_block_line("web_extract", INJECTION_REASON)]
+    assert err.count("[ACP]") == 1
+
+
+def test_block_without_reason_names_governance_policy(tmp_path, capsys):
+    _write_token(tmp_path)
+    hooks = _registered()
+    with patch("urllib.request.urlopen", _fake_urlopen({"action": "block"})):
+        assert _run_call(hooks, "ok") is None
+    assert _block_lines(capsys.readouterr().err) == [_block_line("terminal", "governance policy")]
+
+
+def test_block_reason_has_control_and_bidi_characters_removed(tmp_path, capsys):
+    _write_token(tmp_path)
+    hooks = _registered()
+    reply = {"action": "block", "reason": "\x1b[31mbad‮"}
+    with patch("urllib.request.urlopen", _fake_urlopen(reply)):
+        assert _run_call(hooks, "ok") is None
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "‮" not in err
+    assert _block_lines(err) == [_block_line("terminal", "[31mbad")]
+
+
+def test_applied_block_returns_replacement_and_no_block_line(tmp_path, capsys):
+    _write_token(tmp_path)
+    hooks = _registered()
+    reply = {
+        "action": "block",
+        "reason": "personal data",
+        "modified_tool_response": "[ACP] result withheld: personal data",
+        "pii": {"types": ["email"], "count": 1, "action": "block", "applied": True},
+    }
+    with patch("urllib.request.urlopen", _fake_urlopen(reply)):
+        assert _run_call(hooks, "mail a@example.com") == "[ACP] result withheld: personal data"
+    err = capsys.readouterr().err
+    assert _block_lines(err) == []
+    assert "[ACP] Personal data removed from the terminal result before the model saw it (email)." in err
+
+
+def test_unapplied_pii_block_keeps_personal_data_line_only(tmp_path, capsys):
+    _write_token(tmp_path)
+    hooks = _registered()
+    reply = {"action": "block", "pii": {"applied": False, "count": 1, "types": ["email"]}}
+    with patch("urllib.request.urlopen", _fake_urlopen(reply)):
+        assert _run_call(hooks, "mail a@example.com") is None
+    err = capsys.readouterr().err
+    assert "[ACP] Personal data found in the terminal result (email); the model saw it unchanged." in err
+    assert _block_lines(err) == []
+
+
+def test_post_only_pii_block_says_block_line(tmp_path, capsys):
+    _write_token(tmp_path)
+    reply = {
+        "action": "block",
+        "reason": "personal data",
+        "pii": {"applied": False, "count": 1, "types": ["email"]},
+    }
+    _post_only_call(reply, result="mail a@example.com")
+    assert _block_lines(capsys.readouterr().err) == [_block_line("terminal", "personal data")]
+
+
+def test_block_line_not_silenced_by_acp_shadow_off(tmp_path, capsys, monkeypatch):
+    _write_token(tmp_path)
+    monkeypatch.setenv("ACP_SHADOW", "off")
+    hooks = _registered()
+    with patch("urllib.request.urlopen", _fake_urlopen(INJECTION_BLOCK)):
+        assert _run_call(hooks, "ok") is None
+    assert _block_lines(capsys.readouterr().err) == [_block_line("terminal", INJECTION_REASON)]
+
+
+def test_unapplied_pii_block_with_acp_shadow_off_still_says_block(tmp_path, capsys, monkeypatch):
+    _write_token(tmp_path)
+    monkeypatch.setenv("ACP_SHADOW", "off")
+    hooks = _registered()
+    reply = {"action": "block", "pii": {"applied": False, "count": 1, "types": ["email"]}}
+    with patch("urllib.request.urlopen", _fake_urlopen(reply)):
+        assert _run_call(hooks, "mail a@example.com") is None
+    err = capsys.readouterr().err
+    assert "Personal data found" not in err
+    assert _block_lines(err) == [_block_line("terminal", "governance policy")]
+
+
+def test_block_line_removes_control_characters_from_tool_name(tmp_path, capsys):
+    _write_token(tmp_path)
+    rlo = chr(0x202E)
+    _post_only_call(INJECTION_BLOCK, tool_name="mcp_\x1b[2Jtool" + rlo)
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and rlo not in err
+    assert _block_lines(err) == [_block_line("mcp_[2Jtool", INJECTION_REASON)]
+
+
+def test_unapplied_pii_block_with_gateway_notice_still_says_unchanged(tmp_path, capsys):
+    # The gateway's own notice is shown as-is and does not say the model saw
+    # the result unchanged, so the block line is the one that says it.
+    _write_token(tmp_path)
+    hooks = _registered()
+    notice = "[ACP] Shadow: policy would block this result."
+    reply = {
+        "action": "block",
+        "notice": notice,
+        "pii": {"applied": False, "count": 1, "types": ["email"]},
+    }
+    with patch("urllib.request.urlopen", _fake_urlopen(reply)):
+        assert _run_call(hooks, "mail a@example.com") is None
+    err = capsys.readouterr().err
+    assert notice in err
+    assert "Personal data found" not in err
+    assert _block_lines(err) == [_block_line("terminal", "governance policy")]
+
+
+@pytest.mark.parametrize("action", ["pass", "redact"])
+def test_pass_and_redact_write_no_block_line(tmp_path, capsys, action):
+    _write_token(tmp_path)
+    hooks = _registered()
+    with patch("urllib.request.urlopen", _fake_urlopen({"action": action, "reason": "x"})):
+        assert _run_call(hooks, "ok") is None
+    _post_only_call({"action": action, "reason": "x"})
+    assert _block_lines(capsys.readouterr().err) == []
+
+
 def _fake_hermes_hooks(monkeypatch, names):
     import sys
     import types

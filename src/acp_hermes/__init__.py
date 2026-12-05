@@ -901,10 +901,35 @@ def _send_post(entry: dict[str, Any], timeout: float | None = None) -> dict[str,
     return posted if isinstance(posted, dict) else None
 
 
+def _show_unreplaced_block(tool_name: str, posted: dict[str, Any]) -> None:
+    """Say plainly that a post-hook block changed nothing the model saw.
+
+    A policy outcome, not a shadow notice: ACP_SHADOW=off does not silence it
+    and the reason is not cut. Never raises."""
+    try:
+        if posted.get("action") != "block":
+            return
+        reason = posted.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            why = " ".join(_safe_reason(reason).splitlines()).strip()
+        else:
+            why = ""
+        name = " ".join(_safe_reason(tool_name).splitlines()).strip()
+        sys.stderr.write(
+            f"[ACP] Policy blocks this {name} result ({why or 'governance policy'}), "
+            f"but no replacement was returned, so the model saw it unchanged.\n"
+        )
+    except Exception:
+        pass
+
+
 def _flush_post(entry: dict[str, Any], timeout: float | None = None) -> None:
     """Send a PostToolUse with no rewrite asked for — today's observe path."""
     posted = _send_post(entry, timeout)
     _show_notice(posted.get("notice") if posted else None)
+    if posted:
+        # No rewrite is asked for here, so a block never has a replacement.
+        _show_unreplaced_block(str(entry.get("tool") or ""), posted)
 
 
 def _park_post(key: str, entry: dict[str, Any]) -> None:
@@ -980,15 +1005,27 @@ def _types_suffix(pii: dict[str, Any]) -> str:
     return ""
 
 
-def _personal_data_notice(tool_name: str, posted: dict[str, Any], removed: bool) -> None:
-    """Say what happened to personal data, and only what happened: "removed"
-    only when this hook handed Hermes the rewritten string."""
+def _claims_removal(notice: Any) -> bool:
+    return isinstance(notice, str) and any(w in notice.lower() for w in ("remov", "redact"))
+
+
+def _says_found_unchanged(posted: dict[str, Any]) -> bool:
+    """Whether the "Personal data found … unchanged" line is due for a reply
+    whose rewrite was not handed to Hermes."""
     notice = posted.get("notice")
     pii = posted.get("pii") if isinstance(posted.get("pii"), dict) else {}
     count = pii.get("count")
     found = (isinstance(count, int) and not isinstance(count, bool) and count > 0) or bool(
         _types_suffix(pii)
     )
+    return found and (_claims_removal(notice) or not (isinstance(notice, str) and notice.strip()))
+
+
+def _personal_data_notice(tool_name: str, posted: dict[str, Any], removed: bool) -> None:
+    """Say what happened to personal data, and only what happened: "removed"
+    only when this hook handed Hermes the rewritten string."""
+    notice = posted.get("notice")
+    pii = posted.get("pii") if isinstance(posted.get("pii"), dict) else {}
     if removed:
         if isinstance(notice, str) and notice.strip():
             _show_notice(notice)
@@ -998,12 +1035,9 @@ def _personal_data_notice(tool_name: str, posted: dict[str, Any], removed: bool)
                 f"saw it{_types_suffix(pii)}."
             )
         return
-    claims_removal = isinstance(notice, str) and any(
-        w in notice.lower() for w in ("remov", "redact")
-    )
-    if not claims_removal:
+    if not _claims_removal(notice):
         _show_notice(notice)
-    if found and (claims_removal or not (isinstance(notice, str) and notice.strip())):
+    if _says_found_unchanged(posted):
         _show_notice(
             f"[ACP] Personal data found in the {tool_name} result{_types_suffix(pii)}; "
             f"the model saw it unchanged."
@@ -1063,6 +1097,11 @@ def _transform(
         if isinstance(candidate, str) and candidate != original:
             rewritten = candidate
     _personal_data_notice(tool_name, posted, removed=rewritten is not None)
+    if rewritten is None and (_notices_off() or not _says_found_unchanged(posted)):
+        # One ACP line about the block: the personal-data line already says
+        # the model saw it unchanged when it prints. ACP_SHADOW=off silences
+        # that line, so the block line stands in for it then.
+        _show_unreplaced_block(tool_name, posted)
     return rewritten
 
 
