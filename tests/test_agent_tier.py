@@ -246,12 +246,21 @@ def test_messaging_session_platforms_are_background(monkeypatch, platform):
     assert plugin._agent_tier() == ("background", {"entrypoint": "gateway"})
 
 
-@pytest.mark.parametrize("name", ["HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT"])
-def test_kanban_and_subagent_env_do_not_change_the_attended_check(monkeypatch, name):
-    """They set the tier only; whether an ask can reach a person is unchanged."""
-    before = plugin._attended()
+@pytest.mark.parametrize(
+    "name,mode",
+    [("HERMES_KANBAN_TASK", "kanban"), ("HERMES_DELEGATED_CHILD_CONTEXT", "subagent")],
+)
+def test_kanban_and_subagent_runs_never_claim_a_person(monkeypatch, name, mode):
+    assert plugin._attended()["claim"] is True
     monkeypatch.setenv(name, "1")
-    assert plugin._attended() == before
+    assert plugin._attended() == {"claim": False, "source": "env", "mode": mode}
+    assert plugin._NOBODY_WHY[mode]
+
+
+def test_subagent_inside_a_gateway_session_reports_gateway(monkeypatch):
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+    monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+    assert plugin._agent_tier() == ("background", {"entrypoint": "gateway"})
 
 
 # --- interactive -----------------------------------------------------------------

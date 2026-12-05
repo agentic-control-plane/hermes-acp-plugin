@@ -402,6 +402,8 @@ _NO_PERSON_ENV = (
     ("HERMES_GATEWAY_SESSION", "gateway"),
     ("HERMES_SESSION_PLATFORM", "gateway"),
     ("CI", "ci"),
+    ("HERMES_KANBAN_TASK", "kanban"),
+    ("HERMES_DELEGATED_CHILD_CONTEXT", "subagent"),
 )
 _NOBODY_WHY = {
     "yolo": "--yolo skips approval prompts",
@@ -410,6 +412,8 @@ _NOBODY_WHY = {
     "single-query": "this is a single-query run",
     "gateway": "this session runs through a messaging gateway",
     "ci": "this is a CI run",
+    "kanban": "this session runs as a kanban worker",
+    "subagent": "this session runs as a subagent",
     "no-tty": "there is no terminal",
     "not-interactive": "this is not an interactive Hermes session",
     "unknown": "the plugin cannot confirm that Hermes would ask a person",
@@ -572,8 +576,8 @@ def _background_signals(mode: str) -> dict[str, Any]:
 
 # Env vars the tier reads, with the entrypoint each reports. Cron and CI count
 # only when switched on; a session platform counts unless it is a local one; a
-# kanban worker or a delegated subagent runs with nobody watching. These are
-# for the tier only: the attended check above keeps its own list.
+# kanban worker or a delegated subagent runs with nobody watching. The attended
+# check above keeps its own list, which reads every value as "no person".
 _TIER_ENV = (
     ("HERMES_CRON_SESSION", "cron"),
     ("HERMES_SINGLE_QUERY_SESSION", "single-query"),
