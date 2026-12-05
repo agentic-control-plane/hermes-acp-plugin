@@ -26,6 +26,8 @@ ENV_VARS = (
     "HERMES_GATEWAY_SESSION",
     "HERMES_SESSION_PLATFORM",
     "CI",
+    "HERMES_KANBAN_TASK",
+    "HERMES_DELEGATED_CHILD_CONTEXT",
 )
 ALLOWED_SIGNAL_KEYS = {"entrypoint", "ci", "detectError"}
 
@@ -151,6 +153,14 @@ def _ci(mp, h):
     mp.setenv("CI", "1")
 
 
+def _kanban(mp, h):
+    mp.setenv("HERMES_KANBAN_TASK", "task-42")
+
+
+def _subagent(mp, h):
+    mp.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+
+
 BACKGROUND = [
     pytest.param(_yolo_env, "yolo", id="yolo-env"),
     pytest.param(_session_yolo, "yolo", id="session-yolo"),
@@ -162,6 +172,8 @@ BACKGROUND = [
     pytest.param(_gateway_session, "gateway", id="gateway"),
     pytest.param(_session_platform, "gateway", id="platform"),
     pytest.param(_ci, "ci", id="ci"),
+    pytest.param(_kanban, "kanban", id="kanban-worker"),
+    pytest.param(_subagent, "subagent", id="subagent"),
 ]
 
 
@@ -204,6 +216,42 @@ def test_unreadable_hermes_settings_do_not_hide_a_cron_run(hermes, monkeypatch, 
     monkeypatch.setenv("HERMES_CRON_SESSION", "1")
     assert plugin._attended()["mode"] == "unknown"
     assert plugin._agent_tier() == ("background", {"entrypoint": "cron"})
+
+
+@pytest.mark.parametrize("name,entrypoint", [("CI", "ci"), ("HERMES_CRON_SESSION", "cron")])
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", "Yes", " yes "])
+def test_ci_and_cron_truthy_values_are_background(monkeypatch, name, entrypoint, value):
+    monkeypatch.setenv(name, value)
+    tier, signals = plugin._agent_tier()
+    assert tier == "background"
+    assert signals["entrypoint"] == entrypoint
+
+
+@pytest.mark.parametrize("name", ["CI", "HERMES_CRON_SESSION"])
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", "", "  "])
+def test_ci_and_cron_non_truthy_values_stay_interactive(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    assert plugin._agent_tier() == ("interactive", {})
+
+
+@pytest.mark.parametrize("platform", ["cli", "tui", "desktop", "local", "CLI", " Desktop "])
+def test_local_session_platforms_stay_interactive(monkeypatch, platform):
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", platform)
+    assert plugin._agent_tier() == ("interactive", {})
+
+
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack", "Signal"])
+def test_messaging_session_platforms_are_background(monkeypatch, platform):
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", platform)
+    assert plugin._agent_tier() == ("background", {"entrypoint": "gateway"})
+
+
+@pytest.mark.parametrize("name", ["HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT"])
+def test_kanban_and_subagent_env_do_not_change_the_attended_check(monkeypatch, name):
+    """They set the tier only; whether an ask can reach a person is unchanged."""
+    before = plugin._attended()
+    monkeypatch.setenv(name, "1")
+    assert plugin._attended() == before
 
 
 # --- interactive -----------------------------------------------------------------

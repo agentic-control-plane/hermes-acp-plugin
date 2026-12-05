@@ -570,6 +570,44 @@ def _background_signals(mode: str) -> dict[str, Any]:
     return signals
 
 
+# Env vars the tier reads, with the entrypoint each reports. Cron and CI count
+# only when switched on; a session platform counts unless it is a local one; a
+# kanban worker or a delegated subagent runs with nobody watching. These are
+# for the tier only: the attended check above keeps its own list.
+_TIER_ENV = (
+    ("HERMES_CRON_SESSION", "cron"),
+    ("HERMES_SINGLE_QUERY_SESSION", "single-query"),
+    ("HERMES_GATEWAY_SESSION", "gateway"),
+    ("HERMES_SESSION_PLATFORM", "gateway"),
+    ("CI", "ci"),
+    ("HERMES_KANBAN_TASK", "kanban"),
+    ("HERMES_DELEGATED_CHILD_CONTEXT", "subagent"),
+)
+_TIER_TRUTHY = frozenset({"1", "true", "yes"})
+# Session platforms where a person sits at the Hermes UI itself.
+_LOCAL_PLATFORMS = frozenset({"cli", "tui", "desktop", "local"})
+
+
+def _env_values(name: str) -> tuple[str, ...]:
+    return tuple(v.strip().lower() for v in (os.environ.get(name, ""), _session_env(name)))
+
+
+def _env_truthy(name: str) -> bool:
+    return any(v in _TIER_TRUTHY for v in _env_values(name))
+
+
+def _remote_platform(name: str) -> bool:
+    return any(v and v not in _LOCAL_PLATFORMS for v in _env_values(name))
+
+
+def _tier_env_on(name: str) -> bool:
+    if name in ("HERMES_CRON_SESSION", "CI"):
+        return _env_truthy(name)
+    if name == "HERMES_SESSION_PLATFORM":
+        return _remote_platform(name)
+    return _env_set(name)
+
+
 def _read_tier() -> tuple[str, dict[str, Any]]:
     """Check every background signal on its own, unlike _read_attended: a
     setting that cannot be read (None) must not hide a cron or gateway run."""
@@ -579,8 +617,8 @@ def _read_tier() -> tuple[str, dict[str, Any]]:
         return "background", _background_signals("approvals-off")
     if _finite_turn() is True:
         return "background", _background_signals("single-query")
-    for name, env_mode in _NO_PERSON_ENV:
-        if _env_set(name):
+    for name, env_mode in _TIER_ENV:
+        if _tier_env_on(name):
             return "background", _background_signals(env_mode)
     # unknown → interactive (today's value; never tighten on a guess)
     return "interactive", {}
