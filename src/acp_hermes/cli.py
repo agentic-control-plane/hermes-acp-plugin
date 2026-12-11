@@ -31,7 +31,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from . import PLUGIN_VERSION
+from . import PLUGIN_VERSION, net
 
 DEFAULT_API_BASE = "https://api.agenticcontrolplane.com"
 DEFAULT_DASHBOARD = "https://cloud.agenticcontrolplane.com"
@@ -70,7 +70,7 @@ def _post_json(url: str, body: dict[str, Any], token: str) -> dict[str, Any]:
             "X-GS-Client": f"hermes-plugin/{PLUGIN_VERSION}",
         },
     )
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+    with net.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read() or b"{}")
 
 
@@ -80,7 +80,7 @@ def _get(url: str) -> int:
         method="GET",
         headers={"X-GS-Client": f"hermes-plugin/{PLUGIN_VERSION}"},
     )
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+    with net.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
         return resp.status
 
 
@@ -204,7 +204,7 @@ def _post_json_noauth(url: str, body: dict[str, Any]) -> dict[str, Any]:
             "X-GS-Client": f"hermes-plugin/{PLUGIN_VERSION}",
         },
     )
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+    with net.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read() or b"{}")
 
 
@@ -443,7 +443,7 @@ def _get_json(url: str, token: str) -> dict[str, Any]:
             "X-GS-Client": f"hermes-plugin/{PLUGIN_VERSION}",
         },
     )
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+    with net.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read() or b"{}")
 
 
@@ -612,7 +612,7 @@ def cmd_proxy_setup(args: argparse.Namespace) -> int:
             headers={"Authorization": f"Bearer {acp_key}", "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with net.urlopen(req, timeout=30) as resp:
                 _json.loads(resp.read())
                 print("✓ Verified: a governed, metered completion just went through the proxy.")
                 print("  See it in the console: https://cloud.agenticcontrolplane.com")

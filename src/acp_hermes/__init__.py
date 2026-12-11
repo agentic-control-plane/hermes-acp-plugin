@@ -67,7 +67,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from . import local_store, pricing
+from . import local_store, net, pricing
 
 
 # Only used when the package is imported from a source tree without dist
@@ -291,7 +291,7 @@ def _post_json_full(
         },
     )
     try:
-        with urllib.request.urlopen(
+        with net.urlopen(
             req, timeout=REQUEST_TIMEOUT_SECONDS if timeout is None else timeout
         ) as resp:
             raw = resp.read()

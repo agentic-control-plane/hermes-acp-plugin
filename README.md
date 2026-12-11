@@ -169,6 +169,10 @@ Sends `X-GS-Client: hermes-plugin/<version>` so the dashboard, policy router, an
 
 **Every tool call blocked.** Look at stderr. A `[ACP] gateway unreachable` warning means network failure (fail-open kicked in, so something else blocked you, maybe a policy from another hook). A `[ACP] Denied by policy: …` means the server returned `deny`; check the policy in the ACP dashboard.
 
+## Proxies and company certificates
+
+If your network sends HTTPS through a proxy, ACP uses it. `HTTPS_PROXY` (and `NO_PROXY`) and your system proxy settings are honoured first, then the proxy the installer saved in `~/.acp/network.json`. If your company inspects HTTPS with its own certificate, set `NODE_EXTRA_CA_CERTS` to that certificate file, or let the installer save it. With none of these set, nothing changes.
+
 ## License
 
 MIT
