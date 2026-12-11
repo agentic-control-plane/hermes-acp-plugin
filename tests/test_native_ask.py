@@ -81,6 +81,8 @@ def hermes(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ACP_BEARER_TOKEN", raising=False)
     monkeypatch.delenv("ACP_API_BASE", raising=False)
+    # A CA file here would make net.urlopen bypass the urlopen patches below.
+    monkeypatch.delenv("NODE_EXTRA_CA_CERTS", raising=False)
     (tmp_path / ".acp").mkdir()
     (tmp_path / ".acp" / "credentials").write_text("acp_test_token")
     for name in ENV_VARS:
