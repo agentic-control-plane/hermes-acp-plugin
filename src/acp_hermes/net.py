@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import json
 import os
 import re
@@ -46,9 +47,15 @@ NETWORK_FILE = "network.json"
 _MAX_NETWORK_FILE_BYTES = 64 * 1024
 # A CA bundle is at most a few hundred KB; anything larger is skipped.
 _MAX_CA_FILE_BYTES = 4 * 1024 * 1024
-# How long the proxy gets to accept the connection and answer the CONNECT
-# before ACP is tried directly with what is left of the budget.
+# How long the proxy gets to accept the TCP connection (an off-network laptop
+# fails here fast) ...
 PROXY_CONNECT_WINDOW_SECONDS = 1.0
+# ... and, from the start, to answer the CONNECT: this share of the timeout.
+# The rest is left for the one direct attempt.
+PROXY_ANSWER_SHARE = 0.5
+PROXY_ANSWER_DEFAULT_SECONDS = 2.0
+# After a proxy failure followed by a direct attempt, go direct for this long.
+PROXY_DOWN_SECONDS = 60.0
 # Below this, a direct attempt has no realistic chance; report the proxy failure.
 _MIN_DIRECT_SECONDS = 0.05
 
@@ -241,14 +248,16 @@ class _TunnelAwareHTTPSConnection(http.client.HTTPSConnection):
             super().connect()
             return
         full = self.timeout
+        start = time.monotonic()
         if isinstance(full, (int, float)):
             window = min(full, PROXY_CONNECT_WINDOW_SECONDS)
-            after: float | None = full
+            answer = min(full, max(window, full * PROXY_ANSWER_SHARE))
+            self._acp_end: float | None = start + full
         else:
             window = PROXY_CONNECT_WINDOW_SECONDS
-            after = socket.getdefaulttimeout()
-        self._acp_after = after
-        self._acp_proxy_deadline = time.monotonic() + window
+            answer = PROXY_ANSWER_DEFAULT_SECONDS
+            self._acp_end = None
+        self._acp_proxy_deadline = start + answer
         self._acp_tunnelled = False
         host = f"[{self.host}]" if ":" in self.host else self.host
         label = f"{host}:{self.port}"
@@ -266,7 +275,11 @@ class _TunnelAwareHTTPSConnection(http.client.HTTPSConnection):
         self.sock.settimeout(max(0.01, self._acp_proxy_deadline - time.monotonic()))
         super()._tunnel()
         self._acp_tunnelled = True
-        self.sock.settimeout(self._acp_after)
+        # A late but healthy proxy: the request gets what is left of the budget.
+        if self._acp_end is None:
+            self.sock.settimeout(socket.getdefaulttimeout())
+        else:
+            self.sock.settimeout(max(0.01, self._acp_end - time.monotonic()))
 
 
 class _TunnelAwareHTTPSHandler(urllib.request.HTTPSHandler):
@@ -292,6 +305,9 @@ _cache_lock = threading.Lock()
 _system_proxy: list[str | None] = []  # empty until looked up once
 _network_cache: dict[str, tuple[tuple, dict]] = {}
 _ctx_cache: dict[tuple, ssl.SSLContext | None] = {}
+# proxy URL -> clock time until which it is skipped (it failed recently).
+_proxy_down: dict[str, float] = {}
+_clock = time.monotonic
 
 
 def _system_https_proxy() -> str | None:
@@ -308,6 +324,7 @@ def _reset_caches() -> None:
         _system_proxy.clear()
         _network_cache.clear()
         _ctx_cache.clear()
+        _proxy_down.clear()
 
 
 def _stat_key(path: str | Path, follow_symlinks: bool = True) -> tuple | None:
@@ -331,6 +348,9 @@ def _cached_network_file(acp_dir: Path) -> dict:
         return dict(hit[1])
     value = read_network_file(acp_dir)
     with _cache_lock:
+        if hit is not None:
+            # network.json changed: give every proxy a fresh chance.
+            _proxy_down.clear()
         _network_cache[name] = (key, dict(value))
     return value
 
@@ -437,6 +457,7 @@ def build_opener(
         if ctx is not None:
             direct.append(urllib.request.HTTPSHandler(context=ctx))
         opener.acp_direct = urllib.request.build_opener(*direct)  # type: ignore[attr-defined]
+        opener.acp_proxy = ambient.get("https") or saved["proxy"]  # type: ignore[attr-defined]
     return opener
 
 
@@ -455,13 +476,39 @@ def _direct_request(req: urllib.request.Request) -> urllib.request.Request:
     )
 
 
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
+def _acp_rejection_or_unreachable(exc: urllib.error.HTTPError, first: str) -> urllib.error.URLError:
+    """A 401/403 from the direct attempt: the same HTTPError (body intact)
+    when it carries ACP's JSON error shape, an object with a string "error"
+    or "code", else a URLError so the caller reads it as unreachable."""
+    try:
+        body = exc.read(_MAX_ERROR_BODY_BYTES + 1) or b""
+    except Exception:
+        body = b""
+    try:
+        parsed = json.loads(body) if len(body) <= _MAX_ERROR_BODY_BYTES else None
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and (
+        isinstance(parsed.get("error"), str) or isinstance(parsed.get("code"), str)
+    ):
+        return urllib.error.HTTPError(exc.url, exc.code, exc.msg, exc.hdrs, io.BytesIO(body))
+    return urllib.error.URLError(
+        f"{first}; direct connection got HTTP {exc.code} that is not from ACP"
+    )
+
+
 def urlopen(req, timeout: float):
     """What every call to ACP uses. Raises what urllib.request.urlopen raises.
 
-    Through a proxy, a proxy failure (refused CONNECT, garbage, unreachable
-    within PROXY_CONNECT_WINDOW_SECONDS) is followed by one direct attempt
-    with what is left of `timeout`. If that fails too, a URLError naming
-    both is raised."""
+    Through a proxy, a proxy failure (no TCP accept within
+    PROXY_CONNECT_WINDOW_SECONDS, no CONNECT answer within
+    PROXY_ANSWER_SHARE of `timeout`, a refusal or garbage) is followed by
+    one direct attempt with what is left of `timeout`, and the proxy is
+    skipped (direct only) for PROXY_DOWN_SECONDS. If the direct attempt fails
+    too, a URLError naming both is raised."""
     try:
         opener = build_opener()
     except Exception:
@@ -473,23 +520,39 @@ def urlopen(req, timeout: float):
         return opener.open(req, timeout=timeout)
 
     deadline = time.monotonic() + timeout
+    proxy_key = getattr(opener, "acp_proxy", None) or ""
+    with _cache_lock:
+        until = _proxy_down.get(proxy_key)
+        if until is not None and _clock() >= until:
+            del _proxy_down[proxy_key]
+            until = None
     retry = _direct_request(req)
-    try:
-        return opener.open(req, timeout=timeout)
-    except urllib.error.HTTPError:
-        raise
-    except urllib.error.URLError as exc:
-        if not isinstance(exc.reason, ProxyFailure):
+    if until is not None:
+        first = "proxy failed recently and is skipped"
+    else:
+        try:
+            return opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError:
             raise
-        first = str(exc.reason)
+        except urllib.error.URLError as exc:
+            if not isinstance(exc.reason, ProxyFailure):
+                raise
+            first = str(exc.reason)
 
     remaining = deadline - time.monotonic()
     if remaining < _MIN_DIRECT_SECONDS:
         raise urllib.error.URLError(f"{first}; no time left to try directly")
+    if until is None:
+        with _cache_lock:
+            _proxy_down[proxy_key] = _clock() + PROXY_DOWN_SECONDS
     try:
         return direct.open(retry, timeout=remaining)
-    except urllib.error.HTTPError:
-        # ACP answered directly: its answer, handled as any other.
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            # Off the proxy, a 401/403 may be a firewall's block page rather
+            # than ACP rejecting the key: only ACP's JSON shape counts as one.
+            raise _acp_rejection_or_unreachable(exc, first) from None
+        # Any other HTTP answer is handled as on the normal path.
         raise
     except urllib.error.URLError as exc:
         reason = exc.reason

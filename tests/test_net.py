@@ -20,6 +20,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -78,10 +79,12 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         self.server.seen.append(
-            {"path": self.path, "headers": dict(self.headers), "body": body}
+            {"path": self.path, "headers": dict(self.headers), "body": body,
+             "client_port": self.client_address[1]}
         )
         status = getattr(self.server, "status", 200)
         out = json.dumps({"decision": "allow"} if status == 200 else {"error": "no"}).encode()
+        out = getattr(self.server, "reply_body", None) or out
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
@@ -114,6 +117,8 @@ class _ConnectProxyHandler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self.send_error(502)
             return
+        time.sleep(getattr(srv, "connect_delay", 0))
+        srv.upstream_ports = getattr(srv, "upstream_ports", []) + [upstream.getsockname()[1]]
         self.send_response(200, "Connection Established")
         self.end_headers()
         _relay(self.connection, upstream)

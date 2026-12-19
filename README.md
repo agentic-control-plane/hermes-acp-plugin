@@ -171,7 +171,7 @@ Sends `X-GS-Client: hermes-plugin/<version>` so the dashboard, policy router, an
 
 ## Proxies and company certificates
 
-If your network sends HTTPS through a proxy, ACP uses it. `HTTPS_PROXY` (and `NO_PROXY`) and your system proxy settings are honoured first, then the proxy the installer saved in `~/.acp/network.json`. Only `http://` proxies are supported, and a proxy user is sent only together with a password. If the proxy refuses the connection or cannot be reached within about a second, the hook tries ACP directly once, within the same time limit. If your company inspects HTTPS with its own certificate, set `NODE_EXTRA_CA_CERTS` to that certificate file, or let the installer save it. With none of these set, nothing changes.
+If your network sends HTTPS through a proxy, ACP uses it. `HTTPS_PROXY` (and `NO_PROXY`) and your system proxy settings are honoured first, then the proxy the installer saved in `~/.acp/network.json`. Only `http://` proxies are supported, and a proxy user is sent only together with a password. If the proxy cannot be reached within about a second, does not answer within half the time limit, or refuses the connection, the hook tries ACP directly once within the same time limit, and goes direct for the next minute. If your company inspects HTTPS with its own certificate, set `NODE_EXTRA_CA_CERTS` to that certificate file, or let the installer save it. With none of these set, nothing changes.
 
 ## License
 

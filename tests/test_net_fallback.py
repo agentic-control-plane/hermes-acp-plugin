@@ -124,9 +124,58 @@ def test_closed_proxy_port_goes_direct(tmp_path, monkeypatch, gateway, localhost
     acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_closed_port()}", caFile=str(cert))
     _route_via(monkeypatch, acp)
 
+    started = time.monotonic()
     with net.urlopen(_request(gateway), timeout=4) as resp:
         assert resp.status == 200
+    assert time.monotonic() - started < 1.0
     assert len(gateway.seen) == 1
+
+
+def test_slow_but_healthy_proxy_is_used(tmp_path, monkeypatch, gateway, proxy, localhost_cert):
+    cert, _ = localhost_cert
+    proxy.connect_delay = 1.5
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    _route_via(monkeypatch, acp)
+
+    started = time.monotonic()
+    with net.urlopen(_request(gateway), timeout=4) as resp:
+        assert resp.status == 200
+    elapsed = time.monotonic() - started
+    assert 1.4 <= elapsed < 3, elapsed
+    # The one request came through the tunnel: no direct connection at all.
+    assert len(gateway.seen) == 1
+    assert [s["client_port"] for s in gateway.seen] == proxy.upstream_ports
+
+
+def test_failed_proxy_is_skipped_for_a_while(tmp_path, monkeypatch, gateway, proxy, localhost_cert):
+    cert, _ = localhost_cert
+    now = [1000.0]
+    monkeypatch.setattr(net, "_clock", lambda: now[0])
+    proxy.answer_status = 407
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    _route_via(monkeypatch, acp)
+
+    def call() -> None:
+        with net.urlopen(_request(gateway), timeout=4) as resp:
+            assert resp.status == 200
+
+    call()
+    assert len(proxy.connects) == 1
+    now[0] += net.PROXY_DOWN_SECONDS - 1
+    call()  # skipped: straight to ACP
+    assert len(proxy.connects) == 1
+    now[0] += 2
+    call()  # the time is up: the proxy is tried again
+    assert len(proxy.connects) == 2
+    call()
+    assert len(proxy.connects) == 2
+    # A changed network.json gives the proxy a fresh chance.
+    (acp / "network.json").write_text(
+        json.dumps({"proxy": f"http://127.0.0.1:{_port(proxy)}/", "caFile": str(cert)})
+    )
+    call()
+    assert len(proxy.connects) == 3
+    assert len(gateway.seen) == 5
 
 
 def test_silent_proxy_goes_direct_after_the_window(tmp_path, monkeypatch, gateway, localhost_cert):
@@ -139,7 +188,8 @@ def test_silent_proxy_goes_direct_after_the_window(tmp_path, monkeypatch, gatewa
             assert resp.status == 200
         elapsed = time.monotonic() - started
     assert len(gateway.seen) == 1
-    assert net.PROXY_CONNECT_WINDOW_SECONDS - 0.1 <= elapsed < 3, elapsed
+    # The proxy accepted, so it had half the budget to answer; then direct.
+    assert 1.9 <= elapsed < 4, elapsed
 
 
 def test_garbage_from_the_proxy_goes_direct(tmp_path, monkeypatch, gateway, localhost_cert):
@@ -266,6 +316,60 @@ def test_hook_gateway_401_through_tunnel_is_a_rejected_key(
     lapses = hook._drain_lapses()
     assert [lapse["detail"] for lapse in lapses] == ["key rejected at PreToolUse: http 401"]
     _assert_no_secrets(capsys.readouterr().err)
+
+
+def test_hook_gateway_non_json_401_through_tunnel_is_still_a_rejected_key(
+    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert
+):
+    # The normal path is unchanged: any 401 from the far end is the key.
+    cert, _ = localhost_cert
+    gateway.status = 401
+    gateway.reply_body = b"<html>blocked</html>"
+    _home_network(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_port(gateway)}")
+    assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+    assert [lapse["detail"] for lapse in hook._drain_lapses()] == ["key rejected at PreToolUse: http 401"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_hook_direct_fallback_block_page_is_unreachable_not_a_key(
+    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert, capsys, status
+):
+    cert, _ = localhost_cert
+    proxy.answer_status = 407
+    gateway.status = status
+    gateway.reply_body = b"<html>Blocked by your network administrator</html>"
+    _home_network(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_port(gateway)}")
+
+    assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+    assert len(gateway.seen) == 1
+    lapses = hook._drain_lapses()
+    assert len(lapses) == 1
+    detail = lapses[0]["detail"]
+    assert detail.startswith("gateway unreachable at PreToolUse:")
+    assert f"HTTP {status} that is not from ACP" in detail
+    err = capsys.readouterr().err
+    assert "KEY REJECTED" not in err
+    _assert_no_secrets(detail, err)
+
+
+def test_hook_direct_fallback_acp_401_is_a_rejected_key(
+    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert
+):
+    cert, _ = localhost_cert
+    proxy.answer_status = 407
+    gateway.status = 401
+    gateway.reply_body = json.dumps({"error": "workspace deleted", "code": "workspace_deleted"}).encode()
+    _home_network(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_port(gateway)}")
+
+    seen = []
+    real = acp_hermes._key_rejected
+    monkeypatch.setattr(acp_hermes, "_key_rejected", lambda *a: seen.append(a) or real(*a))
+    assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+    # The body survives the check: its code still reaches the handler.
+    assert [(a[1], a[2]) for a in seen] == [(401, "workspace_deleted")]
 
 
 def test_hook_refusal_and_direct_failure_is_unreachable_with_a_lapse(
