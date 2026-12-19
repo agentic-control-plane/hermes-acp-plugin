@@ -404,14 +404,23 @@ def test_hook_gateway_non_json_401_through_tunnel_is_still_a_rejected_key(
     assert [lapse["detail"] for lapse in hook._drain_lapses()] == ["key rejected at PreToolUse: http 401"]
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html>Blocked by your network administrator</html>",
+        b"",
+        b'["not", "acp"]',
+        b'{"message": "blocked", "ok": true}',
+    ],
+)
 @pytest.mark.parametrize("status", [401, 403])
 def test_hook_direct_fallback_block_page_is_unreachable_not_a_key(
-    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert, capsys, status
+    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert, capsys, status, body
 ):
     cert, _ = localhost_cert
     proxy.answer_status = 407
     gateway.status = status
-    gateway.reply_body = b"<html>Blocked by your network administrator</html>"
+    gateway.reply_body = body
     _home_network(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{_port(proxy)}", caFile=str(cert))
     monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_port(gateway)}")
 
@@ -427,13 +436,22 @@ def test_hook_direct_fallback_block_page_is_unreachable_not_a_key(
     _assert_no_secrets(detail, err)
 
 
+@pytest.mark.parametrize(
+    "payload, code",
+    [
+        ({"ok": False, "reason": "unauthenticated"}, None),
+        ({"ok": False, "reason": "unauthenticated", "code": "x"}, "x"),
+        ({"ok": False, "error": "invalid key"}, None),
+        ({"error": "workspace deleted", "code": "workspace_deleted"}, "workspace_deleted"),
+    ],
+)
 def test_hook_direct_fallback_acp_401_is_a_rejected_key(
-    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert
+    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert, payload, code
 ):
     cert, _ = localhost_cert
     proxy.answer_status = 407
     gateway.status = 401
-    gateway.reply_body = json.dumps({"error": "workspace deleted", "code": "workspace_deleted"}).encode()
+    gateway.reply_body = json.dumps(payload).encode()
     _home_network(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
     monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_port(gateway)}")
 
@@ -442,7 +460,8 @@ def test_hook_direct_fallback_acp_401_is_a_rejected_key(
     monkeypatch.setattr(acp_hermes, "_key_rejected", lambda *a: seen.append(a) or real(*a))
     assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
     # The body survives the check: its code still reaches the handler.
-    assert [(a[1], a[2]) for a in seen] == [(401, "workspace_deleted")]
+    assert [(a[1], a[2]) for a in seen] == [(401, code)]
+    assert [lapse["detail"] for lapse in hook._drain_lapses()] == ["key rejected at PreToolUse: http 401"]
 
 
 def test_hook_refusal_and_direct_failure_is_unreachable_with_a_lapse(

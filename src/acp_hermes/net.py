@@ -481,8 +481,9 @@ _MAX_ERROR_BODY_BYTES = 64 * 1024
 
 def _acp_rejection_or_unreachable(exc: urllib.error.HTTPError, first: str) -> urllib.error.URLError:
     """A 401/403 from the direct attempt: the same HTTPError (body intact)
-    when it carries ACP's JSON error shape, an object with a string "error"
-    or "code", else a URLError so the caller reads it as unreachable."""
+    when it carries ACP's JSON error shape (an object with "ok": false or a
+    string "reason", "error" or "code"), else a URLError so the caller reads
+    it as unreachable."""
     try:
         body = exc.read(_MAX_ERROR_BODY_BYTES + 1) or b""
     except Exception:
@@ -498,7 +499,8 @@ def _acp_rejection_or_unreachable(exc: urllib.error.HTTPError, first: str) -> ur
     except ValueError:
         parsed = None
     if isinstance(parsed, dict) and (
-        isinstance(parsed.get("error"), str) or isinstance(parsed.get("code"), str)
+        parsed.get("ok") is False
+        or any(isinstance(parsed.get(k), str) for k in ("reason", "error", "code"))
     ):
         return urllib.error.HTTPError(exc.url, exc.code, exc.msg, exc.hdrs, io.BytesIO(body))
     return urllib.error.URLError(

@@ -84,7 +84,8 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         )
         status = getattr(self.server, "status", 200)
         out = json.dumps({"decision": "allow"} if status == 200 else {"error": "no"}).encode()
-        out = getattr(self.server, "reply_body", None) or out
+        if getattr(self.server, "reply_body", None) is not None:
+            out = self.server.reply_body
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
