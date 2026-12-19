@@ -251,6 +251,39 @@ def test_a_failed_direct_attempt_during_the_skip_ends_it(
     assert len(proxy.connects) == 2
 
 
+@pytest.mark.parametrize(
+    "status, body, skips",
+    [
+        (200, None, True),
+        (503, json.dumps({"ok": False, "reason": "overloaded"}).encode(), True),
+        (503, b"<html>Service blocked</html>", False),
+        (503, b"", False),
+    ],
+)
+def test_only_an_acp_answer_on_the_direct_attempt_starts_the_skip(
+    tmp_path, monkeypatch, gateway, proxy, localhost_cert, status, body, skips
+):
+    cert, _ = localhost_cert
+    proxy.answer_status = 407
+    gateway.status = status
+    gateway.reply_body = body
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    _route_via(monkeypatch, acp)
+
+    def call() -> None:
+        try:
+            net.urlopen(_request(gateway), timeout=4).close()
+        except urllib.error.HTTPError as exc:
+            # The answer itself is still handed on as an HTTP error.
+            assert exc.code == status
+            exc.close()
+
+    call()
+    assert bool(net._proxy_down) is skips
+    call()
+    assert len(proxy.connects) == (1 if skips else 2)
+
+
 def test_silent_proxy_goes_direct_after_the_window(tmp_path, monkeypatch, gateway, localhost_cert):
     cert, _ = localhost_cert
     with _raw_server(None) as port:

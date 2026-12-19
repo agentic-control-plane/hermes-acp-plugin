@@ -479,11 +479,10 @@ def _direct_request(req: urllib.request.Request) -> urllib.request.Request:
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 
 
-def _acp_rejection_or_unreachable(exc: urllib.error.HTTPError, first: str) -> urllib.error.URLError:
-    """A 401/403 from the direct attempt: the same HTTPError (body intact)
-    when it carries ACP's JSON error shape (an object with "ok": false or a
-    string "reason", "error" or "code"), else a URLError so the caller reads
-    it as unreachable."""
+def _reread_http_error(exc: urllib.error.HTTPError) -> tuple[urllib.error.HTTPError, bool]:
+    """(an equal HTTPError with the body intact, whether the body has ACP's
+    JSON error shape: an object with "ok": false or a string "reason",
+    "error" or "code"). The original is closed."""
     try:
         body = exc.read(_MAX_ERROR_BODY_BYTES + 1) or b""
     except Exception:
@@ -498,14 +497,12 @@ def _acp_rejection_or_unreachable(exc: urllib.error.HTTPError, first: str) -> ur
         parsed = json.loads(body) if len(body) <= _MAX_ERROR_BODY_BYTES else None
     except ValueError:
         parsed = None
-    if isinstance(parsed, dict) and (
+    shaped = isinstance(parsed, dict) and (
         parsed.get("ok") is False
         or any(isinstance(parsed.get(k), str) for k in ("reason", "error", "code"))
-    ):
-        return urllib.error.HTTPError(exc.url, exc.code, exc.msg, exc.hdrs, io.BytesIO(body))
-    return urllib.error.URLError(
-        f"{first}; direct connection got HTTP {exc.code} that is not from ACP"
     )
+    copy = urllib.error.HTTPError(exc.url, exc.code, exc.msg, exc.hdrs, io.BytesIO(body))
+    return copy, shaped
 
 
 def urlopen(req, timeout: float):
@@ -552,8 +549,9 @@ def urlopen(req, timeout: float):
     if remaining < _MIN_DIRECT_SECONDS:
         raise urllib.error.URLError(f"{first}; no time left to try directly")
 
-    # The proxy is skipped only once ACP itself has answered directly, and
-    # the skip ends as soon as a direct attempt fails.
+    # The proxy is skipped only once ACP itself has answered directly (a 2xx,
+    # or an error with ACP's JSON shape), and the skip ends as soon as a
+    # direct attempt fails or gets any other answer.
     def acp_answered() -> None:
         if until is None:
             with _cache_lock:
@@ -566,18 +564,19 @@ def urlopen(req, timeout: float):
     try:
         resp = direct.open(retry, timeout=remaining)
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
+        copy, shaped = _reread_http_error(exc)
+        if shaped:
+            acp_answered()
+        else:
+            direct_failed()
+        if exc.code in (401, 403) and not shaped:
             # Off the proxy, a 401/403 may be a firewall's block page rather
             # than ACP rejecting the key: only ACP's JSON shape counts as one.
-            out = _acp_rejection_or_unreachable(exc, first)
-            if isinstance(out, urllib.error.HTTPError):
-                acp_answered()
-            else:
-                direct_failed()
-            raise out from None
-        # Any other HTTP answer is handled as on the normal path.
-        acp_answered()
-        raise
+            raise urllib.error.URLError(
+                f"{first}; direct connection got HTTP {exc.code} that is not from ACP"
+            ) from None
+        # Otherwise the answer is handled as on the normal path.
+        raise copy from None
     except urllib.error.URLError as exc:
         direct_failed()
         reason = exc.reason
