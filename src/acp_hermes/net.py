@@ -487,6 +487,12 @@ def _acp_rejection_or_unreachable(exc: urllib.error.HTTPError, first: str) -> ur
         body = exc.read(_MAX_ERROR_BODY_BYTES + 1) or b""
     except Exception:
         body = b""
+    finally:
+        # The original is replaced or dropped either way; release its socket.
+        try:
+            exc.close()
+        except Exception:
+            pass
     try:
         parsed = json.loads(body) if len(body) <= _MAX_ERROR_BODY_BYTES else None
     except ValueError:
@@ -506,9 +512,10 @@ def urlopen(req, timeout: float):
     Through a proxy, a proxy failure (no TCP accept within
     PROXY_CONNECT_WINDOW_SECONDS, no CONNECT answer within
     PROXY_ANSWER_SHARE of `timeout`, a refusal or garbage) is followed by
-    one direct attempt with what is left of `timeout`, and the proxy is
-    skipped (direct only) for PROXY_DOWN_SECONDS. If the direct attempt fails
-    too, a URLError naming both is raised."""
+    one direct attempt with what is left of `timeout`. If ACP answers that
+    attempt, the proxy is skipped (direct only) for PROXY_DOWN_SECONDS; any
+    failed direct attempt ends the skip. If the direct attempt fails too, a
+    URLError naming both is raised."""
     try:
         opener = build_opener()
     except Exception:
@@ -542,23 +549,45 @@ def urlopen(req, timeout: float):
     remaining = deadline - time.monotonic()
     if remaining < _MIN_DIRECT_SECONDS:
         raise urllib.error.URLError(f"{first}; no time left to try directly")
-    if until is None:
+
+    # The proxy is skipped only once ACP itself has answered directly, and
+    # the skip ends as soon as a direct attempt fails.
+    def acp_answered() -> None:
+        if until is None:
+            with _cache_lock:
+                _proxy_down[proxy_key] = _clock() + PROXY_DOWN_SECONDS
+
+    def direct_failed() -> None:
         with _cache_lock:
-            _proxy_down[proxy_key] = _clock() + PROXY_DOWN_SECONDS
+            _proxy_down.pop(proxy_key, None)
+
     try:
-        return direct.open(retry, timeout=remaining)
+        resp = direct.open(retry, timeout=remaining)
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             # Off the proxy, a 401/403 may be a firewall's block page rather
             # than ACP rejecting the key: only ACP's JSON shape counts as one.
-            raise _acp_rejection_or_unreachable(exc, first) from None
+            out = _acp_rejection_or_unreachable(exc, first)
+            if isinstance(out, urllib.error.HTTPError):
+                acp_answered()
+            else:
+                direct_failed()
+            raise out from None
         # Any other HTTP answer is handled as on the normal path.
+        acp_answered()
         raise
     except urllib.error.URLError as exc:
+        direct_failed()
         reason = exc.reason
         detail = _describe(reason) if isinstance(reason, BaseException) else str(reason)
         raise urllib.error.URLError(f"{first}; direct connection also failed: {detail}") from None
     except (OSError, http.client.HTTPException) as exc:
+        direct_failed()
         raise urllib.error.URLError(
             f"{first}; direct connection also failed: {_describe(exc)}"
         ) from None
+    except BaseException:
+        direct_failed()
+        raise
+    acp_answered()
+    return resp

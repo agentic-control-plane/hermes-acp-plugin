@@ -178,6 +178,79 @@ def test_failed_proxy_is_skipped_for_a_while(tmp_path, monkeypatch, gateway, pro
     assert len(gateway.seen) == 5
 
 
+def _route_with_blockable_direct(monkeypatch, acp: Path, blocked: list) -> None:
+    """Like _route_via, but while blocked[0] is true the direct attempt is
+    refused, as on a network where only the proxy leads out."""
+    build = net.build_opener
+
+    class _Refused:
+        def open(self, req, timeout=None):
+            raise urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+
+    def _build():
+        opener = build({}, acp)
+        if blocked[0] and opener is not None:
+            opener.acp_direct = _Refused()
+        return opener
+
+    monkeypatch.setattr(net, "build_opener", _build)
+
+
+def test_one_proxy_blip_with_direct_blocked_does_not_skip_the_proxy(
+    tmp_path, monkeypatch, gateway, proxy, localhost_cert
+):
+    cert, _ = localhost_cert
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    _route_with_blockable_direct(monkeypatch, acp, [True])
+
+    proxy.answer_status = 502
+    with pytest.raises(urllib.error.URLError) as info:
+        net.urlopen(_request(gateway), timeout=4)
+    assert "direct connection also failed" in str(info.value)
+    assert net._proxy_down == {}
+
+    proxy.answer_status = None
+    for expected in (2, 3):
+        with net.urlopen(_request(gateway), timeout=4) as resp:
+            assert resp.status == 200
+        assert len(proxy.connects) == expected
+    assert len(gateway.seen) == 2
+
+
+@pytest.mark.parametrize("how", ["refused", "block page"])
+def test_a_failed_direct_attempt_during_the_skip_ends_it(
+    tmp_path, monkeypatch, gateway, proxy, localhost_cert, how
+):
+    cert, _ = localhost_cert
+    blocked = [False]
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    _route_with_blockable_direct(monkeypatch, acp, blocked)
+
+    proxy.answer_status = 407
+    with net.urlopen(_request(gateway), timeout=4) as resp:  # ACP answers direct: skip
+        assert resp.status == 200
+    assert len(proxy.connects) == 1 and list(net._proxy_down)
+
+    if how == "refused":
+        blocked[0] = True
+    else:
+        gateway.status = 401
+        gateway.reply_body = b"<html>blocked</html>"
+    with pytest.raises(urllib.error.URLError) as info:
+        net.urlopen(_request(gateway), timeout=4)  # during the skip: direct only
+    assert not isinstance(info.value, urllib.error.HTTPError)
+    assert len(proxy.connects) == 1
+    assert net._proxy_down == {}
+
+    blocked[0] = False
+    gateway.status = 200
+    gateway.reply_body = None
+    proxy.answer_status = None
+    with net.urlopen(_request(gateway), timeout=4) as resp:  # the proxy is tried again
+        assert resp.status == 200
+    assert len(proxy.connects) == 2
+
+
 def test_silent_proxy_goes_direct_after_the_window(tmp_path, monkeypatch, gateway, localhost_cert):
     cert, _ = localhost_cert
     with _raw_server(None) as port:
