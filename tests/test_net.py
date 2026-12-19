@@ -42,6 +42,7 @@ def _no_ambient_proxy(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+    getattr(net, "_reset_caches", lambda: None)()
     monkeypatch.setattr(net, "_system_https_proxy", lambda: None)
 
 
@@ -79,8 +80,9 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         self.server.seen.append(
             {"path": self.path, "headers": dict(self.headers), "body": body}
         )
-        out = json.dumps({"decision": "allow"}).encode()
-        self.send_response(200)
+        status = getattr(self.server, "status", 200)
+        out = json.dumps({"decision": "allow"} if status == 200 else {"error": "no"}).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
@@ -96,8 +98,9 @@ class _ConnectProxyHandler(http.server.BaseHTTPRequestHandler):
         srv.connects.append(
             {"target": self.path, "proxy_auth": self.headers.get("Proxy-Authorization")}
         )
-        if srv.answer_407:
-            self.send_response(407, "Proxy Authentication Required")
+        status = 407 if srv.answer_407 else getattr(srv, "answer_status", None)
+        if status:
+            self.send_response(status)
             self.send_header("Proxy-Authenticate", 'Basic realm="test"')
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -246,8 +249,12 @@ def test_no_proxy_goes_direct(tmp_path, gateway, proxy, localhost_cert):
 @pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy"])
 def test_environment_proxy_wins_over_saved_proxy(tmp_path, name):
     acp = _acp_dir(tmp_path, proxy="http://proxy.example.internal:3128", caFile=None)
-    # The environment proxy is left to urllib's own handling: no handler of ours.
-    assert net.build_opener({name: "http://127.0.0.1:1"}, acp) is None
+    # The environment proxy is used as urllib would; the saved one is not.
+    opener = net.build_opener({name: "http://127.0.0.1:1"}, acp)
+    assert _proxy_handlers(opener) == []
+    assert [h.proxies for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)] == [
+        {"https": "http://127.0.0.1:1"}
+    ]
     # Without it, the saved proxy is used.
     opener = net.build_opener({}, acp)
     assert opener is not None
@@ -257,7 +264,11 @@ def test_environment_proxy_wins_over_saved_proxy(tmp_path, name):
 def test_system_proxy_wins_over_saved_proxy(tmp_path, monkeypatch):
     acp = _acp_dir(tmp_path, proxy="http://proxy.example.internal:3128", caFile=None)
     monkeypatch.setattr(net, "_system_https_proxy", lambda: "http://system.example.internal:8080")
-    assert net.build_opener({}, acp) is None
+    opener = net.build_opener({}, acp)
+    assert _proxy_handlers(opener) == []
+    assert [h.proxies for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)] == [
+        {"https": "http://system.example.internal:8080"}
+    ]
 
 
 @pytest.mark.parametrize("name", ["HTTP_PROXY", "all_proxy", "NO_PROXY"])

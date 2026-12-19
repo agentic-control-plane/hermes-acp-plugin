@@ -1,0 +1,383 @@
+"""A proxy that refuses, answers garbage or cannot be reached: one direct try.
+
+Local sockets only. The stubs and the throwaway localhost certificate come
+from test_net.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import json
+import os
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+import acp_hermes
+from acp_hermes import net
+
+from .test_net import (  # noqa: F401 — fixtures are used by name
+    TOKEN,
+    _acp_dir,
+    _no_ambient_proxy,
+    _port,
+    _request,
+    gateway,
+    localhost_cert,
+    proxy,
+)
+
+SECRET = "s3cretpass"
+
+
+@contextlib.contextmanager
+def _raw_server(reply: bytes | None):
+    """A TCP server that sends `reply` to whatever it is sent and closes, or,
+    with reply=None, accepts and never answers."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    srv.settimeout(0.1)
+    stop = threading.Event()
+    held: list[socket.socket] = []
+
+    def run() -> None:
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if reply is None:
+                held.append(conn)
+                continue
+            try:
+                conn.settimeout(2)
+                conn.recv(65536)
+                conn.sendall(reply)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        yield srv.getsockname()[1]
+    finally:
+        stop.set()
+        thread.join(2)
+        srv.close()
+        for c in held:
+            c.close()
+
+
+def _closed_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _route_via(monkeypatch, acp: Path, env: dict | None = None) -> None:
+    build = net.build_opener
+    monkeypatch.setattr(net, "build_opener", lambda: build(dict(env or {}), acp))
+
+
+def _assert_no_secrets(*texts: str) -> None:
+    for text in texts:
+        assert SECRET not in text
+        assert TOKEN not in text
+
+
+# ── net.urlopen: proxy failures go direct once ──────────────────────────
+
+
+@pytest.mark.parametrize("status", [407, 403, 502])
+def test_proxy_refusal_goes_direct_once(tmp_path, monkeypatch, gateway, proxy, localhost_cert, status):
+    cert, _ = localhost_cert
+    proxy.answer_status = status
+    acp = _acp_dir(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    _route_via(monkeypatch, acp)
+
+    with net.urlopen(_request(gateway), timeout=4) as resp:
+        assert resp.status == 200
+        assert json.loads(resp.read())["decision"] == "allow"
+
+    assert len(proxy.connects) == 1
+    assert len(gateway.seen) == 1
+    headers = gateway.seen[0]["headers"]
+    assert headers.get("Authorization") == f"Bearer {TOKEN}"
+    assert not any(k.lower() == "proxy-authorization" for k in headers)
+
+
+def test_closed_proxy_port_goes_direct(tmp_path, monkeypatch, gateway, localhost_cert):
+    cert, _ = localhost_cert
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_closed_port()}", caFile=str(cert))
+    _route_via(monkeypatch, acp)
+
+    with net.urlopen(_request(gateway), timeout=4) as resp:
+        assert resp.status == 200
+    assert len(gateway.seen) == 1
+
+
+def test_silent_proxy_goes_direct_after_the_window(tmp_path, monkeypatch, gateway, localhost_cert):
+    cert, _ = localhost_cert
+    with _raw_server(None) as port:
+        acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{port}", caFile=str(cert))
+        _route_via(monkeypatch, acp)
+        started = time.monotonic()
+        with net.urlopen(_request(gateway), timeout=4) as resp:
+            assert resp.status == 200
+        elapsed = time.monotonic() - started
+    assert len(gateway.seen) == 1
+    assert net.PROXY_CONNECT_WINDOW_SECONDS - 0.1 <= elapsed < 3, elapsed
+
+
+def test_garbage_from_the_proxy_goes_direct(tmp_path, monkeypatch, gateway, localhost_cert):
+    cert, _ = localhost_cert
+    with _raw_server(b"this is not http\r\n\r\n") as port:
+        acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{port}", caFile=str(cert))
+        _route_via(monkeypatch, acp)
+        with net.urlopen(_request(gateway), timeout=4) as resp:
+            assert resp.status == 200
+    assert len(gateway.seen) == 1
+
+
+def test_environment_proxy_refusal_goes_direct_past_the_environment(
+    tmp_path, monkeypatch, gateway, proxy, localhost_cert
+):
+    cert, _ = localhost_cert
+    url = f"http://user:{SECRET}@127.0.0.1:{_port(proxy)}"
+    monkeypatch.setenv("HTTPS_PROXY", url)
+    acp = _acp_dir(tmp_path, caFile=str(cert))
+    _route_via(monkeypatch, acp, {"HTTPS_PROXY": url})
+
+    # Working: the request goes through the environment proxy.
+    with net.urlopen(_request(gateway), timeout=4) as resp:
+        assert resp.status == 200
+    assert len(proxy.connects) == 1
+
+    # Refused: one direct attempt, not through the environment proxy again.
+    proxy.answer_status = 407
+    with net.urlopen(_request(gateway), timeout=4) as resp:
+        assert resp.status == 200
+    assert len(proxy.connects) == 2
+    assert len(gateway.seen) == 2
+
+
+def test_refusal_and_direct_failure_stay_inside_the_budget(tmp_path, monkeypatch, localhost_cert):
+    cert, _ = localhost_cert
+    with _raw_server(None) as proxy_port, _raw_server(None) as gw_port:
+        acp = _acp_dir(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{proxy_port}", caFile=str(cert))
+        _route_via(monkeypatch, acp)
+        req = urllib.request.Request(
+            f"https://localhost:{gw_port}/govern/tool-use",
+            data=b"{}",
+            method="POST",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        started = time.monotonic()
+        with pytest.raises(urllib.error.URLError) as info:
+            net.urlopen(req, timeout=2)
+        elapsed = time.monotonic() - started
+    assert elapsed < 2.5, elapsed
+    text = str(info.value)
+    assert "direct connection also failed" in text
+    assert f"127.0.0.1:{proxy_port}" in text
+    _assert_no_secrets(text, repr(info.value))
+
+
+def test_gateway_error_through_a_working_tunnel_is_not_retried(
+    tmp_path, monkeypatch, gateway, proxy, localhost_cert
+):
+    cert, _ = localhost_cert
+    gateway.status = 503
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    _route_via(monkeypatch, acp)
+    with pytest.raises(urllib.error.HTTPError) as info:
+        net.urlopen(_request(gateway), timeout=4)
+    assert info.value.code == 503
+    assert len(proxy.connects) == 1
+    assert len(gateway.seen) == 1
+
+
+def test_certificate_failure_through_a_working_tunnel_is_not_retried(tmp_path, monkeypatch, gateway, proxy):
+    acp = _acp_dir(tmp_path, proxy=f"http://127.0.0.1:{_port(proxy)}")
+    _route_via(monkeypatch, acp)
+    with pytest.raises(urllib.error.URLError) as info:
+        net.urlopen(_request(gateway), timeout=4)
+    assert not isinstance(info.value.reason, net.ProxyFailure)
+    assert "direct" not in str(info.value)
+    assert len(proxy.connects) == 1
+
+
+# ── the hook: outcomes and lapses ───────────────────────────────────────
+
+
+@pytest.fixture
+def hook(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ACP_BEARER_TOKEN", TOKEN)
+    acp_hermes._drain_lapses()
+    yield acp_hermes
+    acp_hermes._drain_lapses()
+
+
+def _home_network(tmp_path: Path, **network) -> None:
+    d = tmp_path / ".acp"
+    d.mkdir(exist_ok=True)
+    (d / "network.json").write_text(json.dumps(network))
+
+
+def test_hook_proxy_refusal_is_governed_directly(tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert, capsys):
+    cert, _ = localhost_cert
+    proxy.answer_status = 407
+    _home_network(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_port(gateway)}")
+
+    assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+    assert len(gateway.seen) == 1
+    assert hook._drain_lapses() == []
+    err = capsys.readouterr().err
+    assert "key rejected" not in err
+    _assert_no_secrets(err)
+
+
+def test_hook_gateway_401_through_tunnel_is_a_rejected_key(
+    tmp_path, monkeypatch, hook, gateway, proxy, localhost_cert, capsys
+):
+    cert, _ = localhost_cert
+    gateway.status = 401
+    _home_network(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{_port(proxy)}", caFile=str(cert))
+    monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_port(gateway)}")
+
+    assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+    assert len(proxy.connects) == 1
+    assert len(gateway.seen) == 1  # no direct retry
+    lapses = hook._drain_lapses()
+    assert [lapse["detail"] for lapse in lapses] == ["key rejected at PreToolUse: http 401"]
+    _assert_no_secrets(capsys.readouterr().err)
+
+
+def test_hook_refusal_and_direct_failure_is_unreachable_with_a_lapse(
+    tmp_path, monkeypatch, hook, proxy, localhost_cert, capsys
+):
+    cert, _ = localhost_cert
+    proxy.answer_status = 407
+    monkeypatch.setattr(acp_hermes, "REQUEST_TIMEOUT_SECONDS", 1.5)
+    with _raw_server(None) as gw_port:
+        _home_network(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{_port(proxy)}", caFile=str(cert))
+        monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{gw_port}")
+        started = time.monotonic()
+        assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+        elapsed = time.monotonic() - started
+    assert elapsed < 2.0, elapsed
+    lapses = hook._drain_lapses()
+    assert len(lapses) == 1
+    detail = lapses[0]["detail"]
+    assert detail.startswith("gateway unreachable at PreToolUse:")
+    assert "407" in detail and "direct connection also failed" in detail
+    assert "key rejected" not in detail
+    _assert_no_secrets(detail, capsys.readouterr().err)
+
+
+def test_hook_garbage_from_proxy_and_no_direct_route_does_not_raise(
+    tmp_path, monkeypatch, hook, localhost_cert, capsys
+):
+    cert, _ = localhost_cert
+    with _raw_server(b"\x00\x01garbage " + SECRET.encode() + b"\r\n\r\n") as port:
+        _home_network(tmp_path, proxy=f"http://user:{SECRET}@127.0.0.1:{port}", caFile=str(cert))
+        monkeypatch.setenv("ACP_API_BASE", f"https://localhost:{_closed_port()}")
+        assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+    lapses = hook._drain_lapses()
+    assert len(lapses) == 1
+    assert lapses[0]["detail"].startswith("gateway unreachable at PreToolUse:")
+    _assert_no_secrets(lapses[0]["detail"], capsys.readouterr().err)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        http.client.BadStatusLine("garbage"),
+        http.client.IncompleteRead(b"x"),
+        http.client.LineTooLong("header line"),
+        ValueError(f"Invalid header value b'Bearer {TOKEN}\\n'"),
+    ],
+)
+def test_hook_transport_exceptions_become_unreachable(monkeypatch, hook, exc, capsys):
+    def _raise(req, timeout):
+        raise exc
+
+    monkeypatch.setattr(net, "urlopen", _raise)
+    assert hook._pre_tool_call("terminal", {"command": "ls"}, task_id="t1") is None
+    lapses = hook._drain_lapses()
+    assert len(lapses) == 1
+    assert lapses[0]["detail"] == f"gateway unreachable at PreToolUse: {type(exc).__name__}"
+    _assert_no_secrets(capsys.readouterr().err)
+
+
+# ── CA files ────────────────────────────────────────────────────────────
+
+
+def test_oversized_ca_file_is_ignored(tmp_path, localhost_cert):
+    cert, _ = localhost_cert
+    big = tmp_path / "big.pem"
+    pem = Path(cert).read_bytes()
+    big.write_bytes(pem + b"#" * (4 * 1024 * 1024))
+    acp = _acp_dir(tmp_path)
+    assert net.build_opener({"NODE_EXTRA_CA_CERTS": str(big)}, acp) is None
+    # The same certificate at normal size is trusted, so the cap is what refused it.
+    assert net.build_opener({"NODE_EXTRA_CA_CERTS": str(cert)}, acp) is not None
+
+
+def test_directory_ca_file_is_ignored(tmp_path):
+    d = tmp_path / "certs"
+    d.mkdir()
+    acp = _acp_dir(tmp_path, caFile=str(d))
+    assert net.build_opener({}, acp) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_fifo_ca_file_is_ignored_without_blocking(tmp_path):
+    fifo = tmp_path / "ca.pem"
+    os.mkfifo(fifo)
+    acp = _acp_dir(tmp_path)
+    started = time.monotonic()
+    assert net.build_opener({"NODE_EXTRA_CA_CERTS": str(fifo)}, acp) is None
+    assert time.monotonic() - started < 1
+
+
+# ── cache ───────────────────────────────────────────────────────────────
+
+
+def test_network_file_is_read_once_until_it_changes(tmp_path, monkeypatch):
+    reads = []
+    real = net.read_network_file
+    monkeypatch.setattr(net, "read_network_file", lambda d: reads.append(d) or real(d))
+
+    acp = _acp_dir(tmp_path, proxy="http://proxy-a.example.internal:3128")
+    for _ in range(3):
+        opener = net.build_opener({}, acp)
+        assert [h.proxies for h in opener.handlers if isinstance(h, net._SavedProxyHandler)] == [
+            {"https": "http://proxy-a.example.internal:3128"}
+        ]
+    assert len(reads) == 1
+
+    (acp / "network.json").write_text(json.dumps({"proxy": "http://proxy-bb.example.internal:3129"}))
+    opener = net.build_opener({}, acp)
+    assert [h.proxies for h in opener.handlers if isinstance(h, net._SavedProxyHandler)] == [
+        {"https": "http://proxy-bb.example.internal:3129"}
+    ]
+    assert len(reads) == 2
+
+    (acp / "network.json").unlink()
+    assert net.build_opener({}, acp) is None
