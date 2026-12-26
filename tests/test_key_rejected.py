@@ -24,6 +24,8 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("ACP_BEARER_TOKEN", "gsk_test")
     monkeypatch.delenv("ACP_API_BASE", raising=False)
+    # A CA file here would make net.urlopen bypass the urlopen patches below.
+    monkeypatch.delenv("NODE_EXTRA_CA_CERTS", raising=False)
     acp_hermes._reset_ledger_for_tests()
     yield
     acp_hermes._reset_ledger_for_tests()

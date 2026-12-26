@@ -33,6 +33,8 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ACP_API_BASE", raising=False)
     monkeypatch.delenv("ACP_DASHBOARD_BASE", raising=False)
+    # A CA file here would make net.urlopen bypass the urlopen patches below.
+    monkeypatch.delenv("NODE_EXTRA_CA_CERTS", raising=False)
     return tmp_path
 
 

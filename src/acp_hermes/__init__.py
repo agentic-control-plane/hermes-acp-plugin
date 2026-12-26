@@ -53,6 +53,7 @@ from __future__ import annotations
 import atexit
 import datetime as _dt
 import hashlib
+import http.client
 import importlib
 import json
 import os
@@ -67,13 +68,13 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from . import local_store, pricing
+from . import local_store, net, pricing
 
 
 # Only used when the package is imported from a source tree without dist
 # metadata (tests, `python -m` from a checkout). tests/test_cli.py pins it
 # to pyproject's version so a release bump can't leave it behind again.
-_FALLBACK_VERSION = "0.5.0"
+_FALLBACK_VERSION = "0.5.1"
 
 
 def _dist_version() -> str:
@@ -291,7 +292,7 @@ def _post_json_full(
         },
     )
     try:
-        with urllib.request.urlopen(
+        with net.urlopen(
             req, timeout=REQUEST_TIMEOUT_SECONDS if timeout is None else timeout
         ) as resp:
             raw = resp.read()
@@ -317,10 +318,18 @@ def _post_json_full(
         # Report it as what it is, not as "unreachable".
         sys.stderr.write(f"[ACP] gateway returned HTTP {exc.code}; failing open\n")
         return None, f"http {exc.code}", exc.code, code
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        # OSError covers ssl.SSLError and socket errors raised outside urllib's
+        # own wrapping (e.g. while reading the body).
         sys.stderr.write(f"[ACP] gateway unreachable ({exc}); failing open\n")
         reason = getattr(exc, "reason", None) or exc
         return None, f"{type(exc).__name__}: {reason}", None, None
+    except (http.client.HTTPException, ValueError) as exc:
+        # A peer that does not speak HTTP (BadStatusLine, IncompleteRead,
+        # LineTooLong), or a request http.client refuses to send. Named by
+        # class only: these messages can quote the peer's bytes or our headers.
+        sys.stderr.write(f"[ACP] gateway unreachable ({type(exc).__name__}); failing open\n")
+        return None, f"{type(exc).__name__}", None, None
 
 
 def _post_json_detail(

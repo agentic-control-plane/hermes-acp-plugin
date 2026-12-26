@@ -20,6 +20,8 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("ACP_LOCAL_DB", str(tmp_path / "hermes-local.db"))
     monkeypatch.delenv("ACP_LOCAL_METERING", raising=False)
     monkeypatch.delenv("ACP_BEARER_TOKEN", raising=False)
+    # A CA file here would make net.urlopen bypass the urlopen patches below.
+    monkeypatch.delenv("NODE_EXTRA_CA_CERTS", raising=False)
     return tmp_path
 
 

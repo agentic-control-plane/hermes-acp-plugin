@@ -171,6 +171,10 @@ Sends `X-GS-Client: hermes-plugin/<version>` so the dashboard, policy router, an
 
 **Tool calls blocked on a slow network (`plugins.hook_callback_timeout`).** Hermes treats a `pre_tool_call` callback that runs longer than `plugins.hook_callback_timeout` as a failure and blocks the call. The default is 30 seconds, `0` disables the limit, and the maximum is 600. The plugin's gateway request times out after 4 seconds, so the default is safe, but a value below about 5 seconds can make Hermes block tool calls when the network is slow. Leave it at the default or set it to 5 or more.
 
+## Proxies and company certificates
+
+If your network sends HTTPS through a proxy, ACP uses it. `HTTPS_PROXY` (and `NO_PROXY`) and your system proxy settings are honoured first, then the proxy the installer saved in `~/.acp/network.json`. Only `http://` proxies are supported, and a proxy user is sent only together with a password. If the proxy cannot be reached within about a second, does not answer within half the time limit, or refuses the connection, the hook tries ACP directly once within the same time limit, and goes direct for the next minute. If your company inspects HTTPS with its own certificate, set `NODE_EXTRA_CA_CERTS` to that certificate file, or let the installer save it. With none of these set, nothing changes.
+
 ## License
 
 MIT
