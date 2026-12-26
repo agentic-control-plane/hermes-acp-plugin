@@ -1,8 +1,9 @@
 """`hermes-acp report` — local cost & quality X-ray for Hermes runs.
 
 Reads ~/.acp/hermes-local.db (written by the metering hooks) and renders
-spend by model, cache hit rate, context composition, tool error rates, and
-per-task cost spread. Pure stdlib, no network, no account.
+spend by model and against the period before, cache hit rate, context
+composition, tool error rates, per-task cost spread, and what stands out.
+Pure stdlib, no network, no account.
 
 `--json` emits the same aggregates as machine-readable JSON so agents can
 read their own economics and self-optimize.
@@ -14,7 +15,7 @@ import json
 import time
 from typing import Any
 
-from . import local_store
+from . import findings, local_store
 
 
 def _fmt_tokens(n: float) -> str:
@@ -140,6 +141,16 @@ def gather(days: int = 7) -> dict[str, Any]:
             "SELECT COUNT(DISTINCT session_id) FROM model_calls WHERE ts >= ?",
             (since,),
         ).fetchone()[0]
+
+        # Same-length window just before this one. SUM is NULL when nothing is priced.
+        prev_calls, prev_cost = conn.execute(
+            "SELECT COUNT(*), SUM(cost_usd) FROM model_calls WHERE ts >= ? AND ts < ?",
+            (since - days * 86400, since),
+        ).fetchone()
+        previous = (
+            {"cost_usd": prev_cost, "calls": prev_calls} if prev_cost is not None else None
+        )
+        found = findings.find(conn, since)
     finally:
         conn.close()
 
@@ -175,6 +186,8 @@ def gather(days: int = 7) -> dict[str, Any]:
             "p90_tokens": _percentile(task_tokens, 0.9),
             "max_tokens": task_tokens[-1] if task_tokens else 0.0,
         },
+        "previous": previous,
+        "findings": found,
     }
 
 
@@ -217,6 +230,12 @@ def render(data: dict[str, Any]) -> str:
         if t.get("fallback_calls"):
             from .pricing import _FALLBACK_UPDATED
             out(f"  (~{t['fallback_calls']} calls priced from the bundled fallback table, as of {_FALLBACK_UPDATED} — approximate; pip install -U hermes-acp refreshes)")
+        previous = data.get("previous")
+        if previous:
+            out(
+                f"  Previous {data['days']} days: {_fmt_usd(previous['cost_usd'])}"
+                f" (now {total_cost})"
+            )
         out("")
 
         hit = t["cache_hit_rate"]
@@ -273,6 +292,12 @@ def render(data: dict[str, Any]) -> str:
             f"TASKS  {tasks['token_count']} tasks · median {_fmt_tokens(tasks['median_tokens'])} tok"
             f" · p90 {_fmt_tokens(tasks['p90_tokens'])} tok · max {_fmt_tokens(tasks['max_tokens'])} tok"
         )
+        out("")
+
+    if data.get("findings"):
+        out("WHAT STANDS OUT")
+        for finding in data["findings"]:
+            out(f"  {finding['line']}")
         out("")
 
     out("— This is one machine's local view. Policies, inline approvals, the team")
